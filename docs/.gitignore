@@ -1,0 +1,10 @@
+# Hugo build output
+public/
+resources/
+.hugo_build.lock
+.hugo_cache/
+hugo_stats.json
+
+# Hugo module helper files that must not be committed
+go.work
+go.work.sum

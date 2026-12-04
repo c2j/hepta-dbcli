@@ -1,0 +1,125 @@
+sections:
+  - hero
+  - command-box
+  - cards
+  - metrics
+  - faq
+  - cta
+
+hero:
+  eyebrow: MySQL · PolarDB-X · Oracle · GaussDB · DuckDB
+  title_lines:
+    - 一套 CLI 与 MCP 服务,
+    - 覆盖所有数据库。
+  desc: >
+    hepta_dbcli 通过统一的后端层为 MySQL、Oracle、GaussDB 与 DuckDB 提供内省——
+    执行 SQL、跨引擎比对表、导入数据文件、生成合成数据。
+  note: Linux 与 Windows 有预编译二进制;源码构建需要 Rust 1.89+。
+  actions:
+    - label: 快速上手
+      url: zh/docs/
+      icon: fa-solid fa-book-open
+      style: primary
+    - label: CLI 参考
+      url: zh/docs/cli-reference/
+      icon: fa-solid fa-terminal
+      style: ghost
+
+command-box:
+  eyebrow: 一轮操作
+  title: 连接、检查、比对
+  code: |
+    export HEPTA_DBCLI_URL="mysql://user:pass@127.0.0.1:3306/mydb"
+    hepta_dbcli check
+    hepta_dbcli delta-diff --left dev --right prod --table orders
+  lang: bash
+  note: 同一份连接配置同时驱动 CLI、REPL 与全部 7 个 MCP 工具。
+
+cards:
+  eyebrow: 功能一览
+  title: 内省加数据工具
+  columns: 3
+  link_label: 阅读指南
+  items:
+    - name: MCP 服务
+      icon: fa-solid fa-robot
+      meta: stdio · 7 个工具
+      desc: 数据库内省,外加只读 delta_diff——跨连接比对表并返回 JSON 报告。
+      url: zh/docs/mcp/
+    - name: SQL CLI 与 REPL
+      icon: fa-solid fa-terminal
+      meta: table / json / vertical / csv
+      desc: 一次性 SQL、带持久化历史的 rustyline REPL、四种输出格式——CLI 模式支持 DML 与 DDL。
+      url: zh/docs/cli-reference/
+    - name: delta-diff
+      icon: fa-solid fa-code-compare
+      meta: 8 种策略
+      desc: 跨库表比对,支持 hashdiff/joindiff/bucketdiff/iblt/keyeddiff/naivediff/minusdiff,可导出与生成 SQL 补丁。
+      url: zh/docs/cli-reference/
+    - name: load
+      icon: fa-solid fa-file-import
+      meta: JSONL / JSON / CSV
+      desc: 按外键安全顺序把数据文件载入已存在的表,按表事务并逐表审计。
+      url: zh/docs/cli-reference/
+    - name: synth
+      icon: fa-solid fa-wand-magic-sparkles
+      meta: feature `synth`
+      desc: 从真实采样训练表模型,再生成相关合成数据——CSV、JSONL、JSON 或 SQL。
+      url: zh/docs/cli-reference/
+    - name: 多后端层
+      icon: fa-solid fa-layer-group
+      meta: DbPool / DbConn / Dialect
+      desc: 一层 trait 前置 MySQL、Oracle、GaussDB 与 DuckDB——所有接口在各引擎上无需改动。
+      url: zh/docs/architecture/
+
+metrics:
+  eyebrow: 自己数一遍
+  title: 当前版本的接口规模
+  desc: 每个数字都能对照 hepta-dbcli v0.5.15 的仓库核实。
+  columns: 4
+  items:
+    - value: "7"
+      label: MCP 工具
+      desc: 内省工具加 delta_diff
+      icon: fa-solid fa-robot
+    - value: "7"
+      label: CLI 子命令
+      desc: mcp、cli、check、store-password、delta-diff、load、synth
+      icon: fa-solid fa-terminal
+    - value: "4"
+      label: 数据库引擎
+      desc: MySQL/PolarDB-X、Oracle、GaussDB、DuckDB
+      icon: fa-solid fa-database
+    - value: "8"
+      label: 比对策略
+      desc: auto 加 7 种具体算法
+      icon: fa-solid fa-code-compare
+
+faq:
+  eyebrow: 常见问题
+  title: 开始之前
+  items:
+    - question: MCP 服务允许写操作吗?
+      answer: >
+        execute_query 只读(SELECT/EXPLAIN)。delta_diff 仅做比对——增量窗口、导出与
+        SQL 补丁只在 CLI 可用。写操作走 `cli` 或 `load`。
+      open: true
+    - question: 预编译二进制包含 DuckDB 吗?
+      answer: >
+        不包含。Release 二进制与默认 feature 集一致(Oracle + GaussDB + synth)。
+        需要源码构建并加 `--features duckdb`。
+    - question: 配置文件在哪里?
+      answer: >
+        ~/.hepta-dbcli.toml(仍读取旧的 ~/.polardb-mysql.toml),或环境变量
+        HEPTA_DBCLI_URL / HEPTA_DBCLI_PASSWORD。
+    - question: 配置里的 `driver` 有什么作用?
+      answer: >
+        它选择后端(默认 "mysql")。Oracle 连接可设 driver = "oracle",
+        无视 URL 形态。
+
+cta:
+  title: 从快速上手指南开始。
+  desc: 安装二进制、配置连接,几分钟内完成第一次表比对。
+  label: 阅读文档
+  url: zh/docs/
+  style: primary

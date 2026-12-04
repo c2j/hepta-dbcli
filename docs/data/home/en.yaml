@@ -1,0 +1,127 @@
+sections:
+  - hero
+  - command-box
+  - cards
+  - metrics
+  - faq
+  - cta
+
+hero:
+  eyebrow: MySQL · PolarDB-X · Oracle · GaussDB · DuckDB
+  title_lines:
+    - One CLI and MCP server
+    - for all your databases.
+  desc: >
+    hepta_dbcli introspects MySQL, Oracle, GaussDB, and DuckDB through a
+    shared backend layer — run SQL, diff tables across engines, load data
+    files, and generate synthetic data.
+  note: Pre-built binaries for Linux and Windows. Rust 1.89+ to build from source.
+  actions:
+    - label: Get started
+      url: docs/
+      icon: fa-solid fa-book-open
+      style: primary
+    - label: CLI reference
+      url: docs/cli-reference/
+      icon: fa-solid fa-terminal
+      style: ghost
+
+command-box:
+  eyebrow: One loop
+  title: Connect, check, compare
+  code: |
+    export HEPTA_DBCLI_URL="mysql://user:pass@127.0.0.1:3306/mydb"
+    hepta_dbcli check
+    hepta_dbcli delta-diff --left dev --right prod --table orders
+  lang: bash
+  note: The same connection config drives the CLI, the REPL, and all 7 MCP tools.
+
+cards:
+  eyebrow: What it does
+  title: Introspection plus data tooling
+  columns: 3
+  link_label: Read the guide
+  items:
+    - name: MCP server
+      icon: fa-solid fa-robot
+      meta: stdio · 7 tools
+      desc: Database introspection plus a read-only delta_diff that compares tables across connections and returns a JSON report.
+      url: docs/mcp/
+    - name: SQL CLI and REPL
+      icon: fa-solid fa-terminal
+      meta: table / json / vertical / csv
+      desc: One-shot SQL, a rustyline REPL with persistent history, and four output formats — DML and DDL supported in CLI mode.
+      url: docs/cli-reference/
+    - name: delta-diff
+      icon: fa-solid fa-code-compare
+      meta: 8 strategies
+      desc: Cross-database table comparison with hashdiff/joindiff/bucketdiff/iblt/keyeddiff/naivediff/minusdiff, exports, and SQL patches.
+      url: docs/cli-reference/
+    - name: load
+      icon: fa-solid fa-file-import
+      meta: JSONL / JSON / CSV
+      desc: Load data files into existing tables in foreign-key-safe order with per-table transactions and audit.
+      url: docs/cli-reference/
+    - name: synth
+      icon: fa-solid fa-wand-magic-sparkles
+      meta: feature `synth`
+      desc: Train table models from real samples, then generate correlated synthetic data — CSV, JSONL, JSON, or SQL.
+      url: docs/cli-reference/
+    - name: Multi-backend layer
+      icon: fa-solid fa-layer-group
+      meta: DbPool / DbConn / Dialect
+      desc: One trait layer fronts MySQL, Oracle, GaussDB, and DuckDB — every surface works unchanged across engines.
+      url: docs/architecture/
+
+metrics:
+  eyebrow: Count it yourself
+  title: Surfaces in the current release
+  desc: Every number is checkable against the repository of hepta-dbcli v0.5.15.
+  columns: 4
+  items:
+    - value: "7"
+      label: MCP tools
+      desc: introspection plus delta_diff
+      icon: fa-solid fa-robot
+    - value: "7"
+      label: CLI subcommands
+      desc: mcp, cli, check, store-password, delta-diff, load, synth
+      icon: fa-solid fa-terminal
+    - value: "4"
+      label: database engines
+      desc: MySQL/PolarDB-X, Oracle, GaussDB, DuckDB
+      icon: fa-solid fa-database
+    - value: "8"
+      label: diff strategies
+      desc: auto plus 7 concrete algorithms
+      icon: fa-solid fa-code-compare
+
+faq:
+  eyebrow: Questions
+  title: Before you start
+  items:
+    - question: Does the MCP server allow writes?
+      answer: >
+        execute_query is read-only (SELECT/EXPLAIN). delta_diff is
+        compare-only — incremental windows, exports, and SQL patches stay
+        CLI-only. Writes go through `cli` or `load`.
+      open: true
+    - question: Is DuckDB included in pre-built binaries?
+      answer: >
+        No. Release binaries match the default feature set (Oracle +
+        GaussDB + synth). Build with `--features duckdb` from source.
+    - question: Where is the config file?
+      answer: >
+        ~/.hepta-dbcli.toml (legacy ~/.polardb-mysql.toml is still read),
+        or HEPTA_DBCLI_URL / HEPTA_DBCLI_PASSWORD env vars.
+    - question: What does `driver` do in config?
+      answer: >
+        It selects the backend (default "mysql"). Set driver = "oracle"
+        for Oracle connections regardless of URL shape.
+
+cta:
+  title: Start from the getting-started guide.
+  desc: Install the binary, configure a connection, and diff your first tables in minutes.
+  label: Read the docs
+  url: docs/
+  style: primary
