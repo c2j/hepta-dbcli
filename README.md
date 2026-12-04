@@ -4,6 +4,8 @@ CLI and MCP server for MySQL / PolarDB-X / Oracle / GaussDB / DuckDB database in
 
 Current version: **0.5.8**.
 
+📄 Documentation: https://c2j.github.io/hepta-dbcli/ （含离线包 hepta-dbcli-docs-offline.zip 下载）
+
 ## Features
 
 - **MCP server** — spawn as a Model Context Protocol server for AI tools (Claude, Cursor, etc.) with per-dialect read-only enforcement
