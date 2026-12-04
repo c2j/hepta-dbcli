@@ -17,11 +17,12 @@ The result is zipped into public/ so the deployed site serves the download
 directly (the navbar "Offline docs" menu item links to it).
 
 stdlib only (CI: ubuntu python3). Usage:
-    python3 scripts/build_offline.py --public-dir public --zip-name codeweb-docs-offline.zip
+    python3 scripts/build_offline.py --public-dir public --zip-name hepta-dbcli-docs-offline.zip
 """
 
 import argparse
 import base64
+import json
 import re
 import shutil
 import tempfile
@@ -103,17 +104,84 @@ def rewrite_css(css: str, prefix: str) -> str:
     return css
 
 
+def rewrite_index_refs(obj):
+    """Rewrite search-index "ref" fields in place.
+
+    Refs are site-absolute page URLs (/PREFIX/docs/x/); they become
+    root-relative bundle paths (/docs/x/index.html) so search-result
+    navigation works when the bundle is served over http. Under file://
+    root-relative refs point at the filesystem root — a theme constraint.
+    """
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "ref" and isinstance(v, str) and v.startswith("/"):
+                p = v
+                prefix = "/" + SITE_PREFIX
+                if SITE_PREFIX and (p == prefix or p.startswith(prefix + "/")):
+                    p = p[len(prefix):]
+                if p == "":
+                    p = "/"
+                if p.endswith("/"):
+                    p += "index.html"
+                obj[k] = p
+            else:
+                rewrite_index_refs(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            rewrite_index_refs(v)
+
+
+def collect_index_refs(obj, out):
+    """Collect every "ref" string value in a search-index JSON structure."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "ref" and isinstance(v, str):
+                out.append(v)
+            else:
+                collect_index_refs(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            collect_index_refs(v, out)
+
+
+def payload_files(root: Path):
+    """Files to pack into the offline zip, plus the number skipped.
+
+    *.zip files are skipped: the output zip is written into --public-dir,
+    so a previous run's archive would otherwise be embedded in the next
+    bundle and the size would compound on every rebuild.
+    """
+    files, skipped = [], 0
+    for f in sorted(root.rglob("*")):
+        if not f.is_file():
+            continue
+        if f.suffix == ".zip":
+            skipped += 1
+            continue
+        files.append(f)
+    return files, skipped
+
+
 def process_html(html: str, root: Path, prefix: str, stats: dict) -> str:
     base = prefix  # e.g. "../../" — appends directly after "href=" etc.
 
-    # 1. search index attribute -> data: URI (fetch() works on file://)
+    # 1. search index attribute -> data: URI (fetch() works on file://).
+    # Index "ref" fields are rewritten to root-relative bundle paths BEFORE
+    # inlining (see rewrite_index_refs).
     def sub_search_index(m):
         path = next(g for g in (m.group("dq"), m.group("sq"), m.group("uq")) if g is not None)
         f = bundle_file(root, path)
         if f is None:
             return m.group(0)
         stats["search_index"] += 1
-        return m.group("attr") + '"data:application/json;base64,' + base64.b64encode(f.read_bytes()).decode("ascii") + '"'
+        raw = f.read_bytes()
+        try:
+            index = json.loads(raw)
+            rewrite_index_refs(index)
+            raw = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        except (ValueError, TypeError):
+            pass  # not a JSON index — inline as-is
+        return m.group("attr") + '"data:application/json;base64,' + base64.b64encode(raw).decode("ascii") + '"'
 
     html = re.sub(
         r'(?P<attr>data-td-index-src=)' + ATTR_VALUE,
@@ -128,6 +196,7 @@ def process_html(html: str, root: Path, prefix: str, stats: dict) -> str:
         href = amap.get("href", "")
         if "stylesheet" not in amap.get("rel", ""):
             return m.group(0)
+        stats["stylesheet_links"] += 1
         f = bundle_file(root, href)
         if f is None:
             return m.group(0)
@@ -210,10 +279,10 @@ def process_html(html: str, root: Path, prefix: str, stats: dict) -> str:
 
     # 6. remaining site-absolute hrefs/srcs -> depth-relative.
     # NOTE: the original closing quote is consumed by the regex and NOT
-    # re-emitted — re-adding it produced href="..."​" double quotes.
+    # re-emitted — re-adding it produced href="..."" double quotes.
     def rewrite_abs(attr, q, path, prefixed):
-        # step 6b regex consumes the leading "/", so a path that still
-        # starts with "/" is a protocol-relative URL (//host/...) — restore
+        # the regex consumes the leading "/", so a path that still starts
+        # with "/" is a protocol-relative URL (//host/...) — leave it alone
         if path.startswith("/"):
             return None
         p = path
@@ -262,7 +331,7 @@ def process_html(html: str, root: Path, prefix: str, stats: dict) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--public-dir", default="public", help="Hugo output dir (also where the zip is written)")
-    ap.add_argument("--zip-name", default="codeweb-docs-offline.zip", help="zip file name inside public-dir")
+    ap.add_argument("--zip-name", default="hepta-dbcli-docs-offline.zip", help="zip file name inside public-dir")
     ap.add_argument(
         "--site-prefix",
         default="",
@@ -272,15 +341,15 @@ def main() -> None:
 
     global SITE_PREFIX
     public = Path(args.public_dir).resolve()
-    SITE_PREFIX = args.site_prefix or detect_site_prefix(public)
     if not (public / "index.html").is_file():
         raise SystemExit(f"no index.html under {public}; build the site first")
+    SITE_PREFIX = args.site_prefix or detect_site_prefix(public)
 
-    work = Path(tempfile.mkdtemp(prefix="codeweb-offline-"))
+    work = Path(tempfile.mkdtemp(prefix="ogsql-offline-"))
     bundle = work / "site"
     shutil.copytree(public, bundle, ignore=shutil.ignore_patterns(args.zip_name))
 
-    stats = {"pages": 0, "css": 0, "js": 0, "img": 0, "icon": 0, "search_index": 0, "rel_rewrite": 0, "preload_dropped": 0}
+    stats = {"pages": 0, "css": 0, "js": 0, "img": 0, "icon": 0, "search_index": 0, "rel_rewrite": 0, "preload_dropped": 0, "stylesheet_links": 0}
     html_files = sorted(bundle.rglob("*.html"))
     for page in html_files:
         rel = page.relative_to(bundle)
@@ -291,49 +360,87 @@ def main() -> None:
         page.write_text(html, encoding="utf-8")
         stats["pages"] += 1
 
+    # gate: pages reference external stylesheets but none could be inlined —
+    # almost always a wrong/missing --site-prefix (e.g. unminified local
+    # build where auto-detection fails). Fail loudly instead of shipping a
+    # silently broken bundle.
+    if stats["stylesheet_links"] and stats["css"] == 0:
+        raise SystemExit(
+            f"{stats['stylesheet_links']} stylesheet links found but 0 inlined; "
+            "pass --site-prefix explicitly (auto-detect only works on minified output)"
+        )
+
     readme = bundle / "README.txt"
     readme.write_text(
-        "codeweb 文档离线包 / codeweb docs offline bundle\n"
+        "hepta-dbcli 文档离线包 / hepta-dbcli docs offline bundle\n"
         "\n"
-        "中文:直接双击 index.html 即可阅读,无需服务器,站内搜索也可用。\n"
-        "如浏览器限制 file:// 页面,可执行 python3 -m http.server 8000 后访问\n"
-        "http://localhost:8000/ 。\n"
+        "中文:解压后直接双击 index.html 即可阅读,样式与导航正常,无需服务器。\n"
+        "站内搜索的结果跳转需要在包根目录启动本地静态服务:\n"
+        "  python3 -m http.server 8000\n"
+        "然后访问 http://localhost:8000/ 使用搜索(file:// 下根相对链接会指向\n"
+        "文件系统根,这是浏览器与主题的限制,并非包损坏)。\n"
         "\n"
-        "English: open index.html in any browser; no server needed, in-page\n"
-        "search works offline too. If your browser restricts file:// pages,\n"
-        "run: python3 -m http.server 8000  then browse http://localhost:8000/\n"
+        "English: unzip and open index.html directly — reading, styling and\n"
+        "navigation work offline with no server. In-page search results need\n"
+        "a local static server because result links are root-relative:\n"
+        "  python3 -m http.server 8000   then browse http://localhost:8000/\n"
+        "(under file:// a root-relative link resolves against the filesystem\n"
+        "root — a browser/theme constraint, not a broken bundle).\n"
         "\n"
-        "Online version: https://c2j.github.io/codeweb/\n",
+        "Online version: https://c2j.github.io/hepta-dbcli/\n",
         encoding="utf-8",
     )
 
     zip_path = public / args.zip_name
+    payload, zips_skipped = payload_files(bundle)
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for f in sorted(bundle.rglob("*")):
-            if f.is_file():
-                arc = f.relative_to(bundle)
-                info = zipfile.ZipInfo(str(arc), date_time=(1980, 1, 1, 0, 0, 0))
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = 0o644 << 16
-                zf.writestr(info, f.read_bytes())
+        for f in payload:
+            arc = f.relative_to(bundle)
+            info = zipfile.ZipInfo(str(arc), date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, f.read_bytes())
 
     # audit: no bare site-absolute refs may remain in attribute values
     leftovers = []
     for page in html_files:
         text = read_text(page)
-        for m in re.finditer(r"\b(?:href|src|data-td-[a-z-]+src)\s*=\s*[\"']?/(?!/)", text):
+        for m in re.finditer(r"\b(?:href|src|poster|data-td-[a-z-]+src)\s*=\s*[\"']?/(?!/)", text):
             leftovers.append((page.relative_to(bundle), m.group(0)))
     if leftovers:
         for p, frag in leftovers[:10]:
             print(f"  LEFTOVER {p}: {frag}")
         raise SystemExit(f"{len(leftovers)} site-absolute refs survived inlining")
 
+    # audit: every inlined search-index "ref" must be root-relative and
+    # resolve to a real file inside the bundle
+    bad_refs = []
+    for page in html_files:
+        text = read_text(page)
+        for m in re.finditer(r'data-td-index-src="data:application/json;base64,([^"]+)"', text):
+            try:
+                index = json.loads(base64.b64decode(m.group(1)))
+            except (ValueError, TypeError):
+                bad_refs.append((page.relative_to(bundle), "<unparseable index>"))
+                continue
+            refs = []
+            collect_index_refs(index, refs)
+            for ref in refs:
+                target = bundle / ref.lstrip("/")
+                if not ref.startswith("/") or not target.is_file():
+                    bad_refs.append((page.relative_to(bundle), ref))
+    if bad_refs:
+        for p, ref in bad_refs[:10]:
+            print(f"  BAD REF {p}: {ref}")
+        raise SystemExit(f"{len(bad_refs)} search-index refs failed the root-relative/existence check")
+
     size_mb = zip_path.stat().st_size / 1e6
     print(
         "offline bundle: {pages} pages, css={css} js={js} img={img} icon={icon} "
-        "search={search_index} rel-rewrites={rel_rewrite} preload-dropped={preload_dropped}; "
+        "search={search_index} rel-rewrites={rel_rewrite} preload-dropped={preload_dropped} "
+        "zips-skipped={zips_skipped}; "
         "zip {size:.1f} MB -> {zip}".format(
-            size=size_mb, zip=zip_path, **stats
+            size=size_mb, zip=zip_path, zips_skipped=zips_skipped, **stats
         )
     )
     shutil.rmtree(work, ignore_errors=True)

@@ -79,7 +79,7 @@ jobs:
             --baseURL "$PAGES_BASE_URL"
 
       - name: Build offline bundle
-        run: python3 scripts/build_offline.py --public-dir public --zip-name "$ZIPTAG-docs-offline.zip"
+        run: python3 scripts/build_offline.py --public-dir public --zip-name "$ZIPTAG-docs-offline.zip" --site-prefix hepta-dbcli
         env:
           ZIPTAG: ${{ github.event.repository.name }}
 
