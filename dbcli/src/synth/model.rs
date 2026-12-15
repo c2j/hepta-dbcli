@@ -15,6 +15,15 @@ pub struct TableModel {
     pub dialect: String,
     pub provenance: Provenance,
     pub pk: Vec<String>,
+    /// Columns covered by a single-column unique index or a single-column
+    /// primary key, recorded at train time from `table_indexes`. Generation
+    /// uses this (plus `pk`) to tell a referenced *key* — which must stay
+    /// unique for an FK-enforced load — apart from an ordinary referenced
+    /// column (issue #136). Empty on models trained before the field existed
+    /// and on schemas without unique indexes; `serde(default)` keeps those
+    /// models loadable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique_columns: Vec<String>,
     pub columns: HashMap<String, ColumnModel>,
     pub copula: CopulaInfo,
     /// Learned child-row-count distributions keyed by this table's FK column
@@ -208,6 +217,7 @@ mod tests {
                 column_order: vec!["id".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
 
@@ -278,6 +288,7 @@ mod tests {
                 column_order: vec![],
                 correlation: vec![],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
 

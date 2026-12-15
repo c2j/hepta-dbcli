@@ -421,6 +421,7 @@ pub(crate) fn build_model_with_overrides(
             column_order,
             correlation,
         },
+        unique_columns: Vec::new(),
         fk_cardinality: Default::default(),
     };
     Ok((model, skipped))
@@ -630,6 +631,12 @@ pub(crate) fn oversized_marginal_columns(model: &TableModel) -> Vec<(String, usi
 
 pub(crate) fn parse_primary_key(result: &crate::backend::QueryResult) -> Vec<String> {
     crate::delta_diff::metadata::primary_key_columns(result)
+}
+
+/// Columns that are individually unique per the index catalog: single-column
+/// members of unique/primary indexes (issue #136).
+pub(crate) fn parse_unique_columns(result: &crate::backend::QueryResult) -> Vec<String> {
+    crate::delta_diff::metadata::unique_key_columns(result)
 }
 
 /// Normalize catalog primary-key names to the casing of the sampled columns and

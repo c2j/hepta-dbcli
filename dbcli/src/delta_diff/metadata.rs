@@ -599,6 +599,24 @@ pub(crate) fn primary_key_columns(result: &QueryResult) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Columns that are individually unique according to a table_indexes
+/// result: the single-column members of every `is_unique`/`is_primary`
+/// index. A composite unique index does not make any one of its columns
+/// unique, so only one-column index rows contribute (issue #136).
+pub(crate) fn unique_key_columns(result: &QueryResult) -> Vec<String> {
+    let mut columns = Vec::new();
+    for row in &result.rows {
+        if !(value_bool(row.get(1)) || value_bool(row.get(2))) {
+            continue;
+        }
+        let parsed = parse_index_columns(&value_str(row.get(3)));
+        if parsed.len() == 1 {
+            columns.push(parsed[0].clone());
+        }
+    }
+    columns
+}
+
 /// Parse the columns field of a PRIMARY index row. MySQL returns a CSV
 /// ("id, user_id" from GROUP_CONCAT); GaussDB returns pg_get_indexdef
 /// output ("CREATE UNIQUE INDEX ... USING btree (id, user_id)") where the
