@@ -657,6 +657,205 @@ mod tests {
         );
     }
 
+    /// Issue #135: the per-side name lists must come from the real
+    /// `stamp_side_column_names` path — hand-written lists (like
+    /// `apply_to_right_quotes_keys_with_right_side_physical_names`) bypass
+    /// the compare-position mapping and cannot catch index-space bugs.
+    /// Key `id` sits mid-table on the left (compare order
+    /// user_id, id, status, amount) and the right side reorders + uppercases
+    /// every column, so any positional slip shows up as a wrong identifier.
+    #[test]
+    fn sql_patch_uses_names_stamped_through_compare_positions() {
+        use crate::backend::{DbConn, DbError, DbPool};
+        use crate::delta_diff::metadata::TablePlan;
+        use crate::delta_diff::strategy::{ConsistencyMode, DiffContext, SideCtx};
+
+        fn plan(key: &str, compare: &[&str]) -> TablePlan {
+            TablePlan {
+                aux: Default::default(),
+                key_unique: false,
+                url_scheme: "duckdb".into(),
+                key_columns: vec![key.into()],
+                compare_columns: compare.iter().map(|c| (*c).to_string()).collect(),
+                norm_specs: vec![],
+                warnings: vec![],
+                key_specs: vec![],
+            }
+        }
+
+        fn side(name: &str, plan: TablePlan) -> SideCtx {
+            SideCtx {
+                connection_name: name.into(),
+                schema: Some("main".into()),
+                table: "orders".into(),
+                plan,
+            }
+        }
+
+        fn dummy_pool() -> std::sync::Arc<dyn DbPool> {
+            struct P;
+            #[async_trait::async_trait]
+            impl DbPool for P {
+                async fn acquire(&self) -> Result<Box<dyn DbConn + Send>, DbError> {
+                    Err(DbError::unsupported("dummy"))
+                }
+            }
+            std::sync::Arc::new(P)
+        }
+
+        let left_plan = plan("id", &["user_id", "id", "status", "amount", "updated_at"]);
+        let right_plan = plan("ID", &["UPDATED_AT", "AMOUNT", "STATUS", "ID", "USER_ID"]);
+        let paired = crate::delta_diff::pairing::pair_plans(&left_plan, &right_plan);
+        let ctx = DiffContext {
+            left: side("l", left_plan),
+            right: side("r", right_plan),
+            left_pool: dummy_pool(),
+            right_pool: dummy_pool(),
+            key_column: "id".into(),
+            key_columns: vec!["id".into()],
+            left_key_columns: vec!["id".into()],
+            right_key_columns: vec!["ID".into()],
+            filter: None,
+            incremental: None,
+            bisection_factor: 32,
+            bisection_threshold: 16384,
+            sample_limit: 1000,
+            threads: 4,
+            consistency: ConsistencyMode::None,
+            recheck: false,
+            route_warnings: vec![],
+            checkpoint: None,
+            iblt_capacity: 65536,
+            fetch_all_threshold: 4096,
+            naive_max_rows: 4096,
+            strict: false,
+            summary_only: false,
+            same_connection: false,
+            scns: std::sync::OnceLock::new(),
+            verbose: false,
+            minus_max_cells: crate::delta_diff::cmd::DEFAULT_MINUS_MAX_CELLS,
+        };
+
+        // compare minus key -> values [user_id, status, amount, updated_at];
+        // row payloads are [key, ...values] in that order.
+        let mut r = report_keyed();
+        r.key_columns = vec!["id".into()];
+        r.value_columns = vec![
+            "user_id".into(),
+            "status".into(),
+            "amount".into(),
+            "updated_at".into(),
+        ];
+        r.sample_diffs = vec![
+            DiffRow {
+                key: json!(2),
+                left: Some(vec![
+                    json!(2),
+                    json!(200),
+                    json!("paid"),
+                    json!(20.0),
+                    json!("2024-01-02 10:00:00"),
+                ]),
+                right: None,
+                status: DiffStatus::MissingRight,
+                confirmed: true,
+            },
+            DiffRow {
+                key: json!(1),
+                left: Some(vec![
+                    json!(1),
+                    json!(100),
+                    json!("new"),
+                    json!(10.5),
+                    json!("2024-01-01 10:00:00"),
+                ]),
+                right: Some(vec![
+                    json!(1),
+                    json!(101),
+                    json!("paid"),
+                    json!(11.25),
+                    json!("2024-01-01 11:00:00"),
+                ]),
+                status: DiffStatus::Modified,
+                confirmed: true,
+            },
+        ];
+        r.summary = DiffSummary {
+            left_total: 2,
+            right_total: 2,
+            missing_left: 0,
+            missing_right: 1,
+            modified: 1,
+            diff_rate: 1.0,
+        };
+
+        crate::delta_diff::stamp_side_column_names(&mut r, &ctx, &paired);
+
+        assert_eq!(
+            r.left_column_names,
+            Some(vec![
+                "id".to_string(),
+                "user_id".to_string(),
+                "status".to_string(),
+                "amount".to_string(),
+                "updated_at".to_string(),
+            ])
+        );
+        assert_eq!(
+            r.right_column_names,
+            Some(vec![
+                "ID".to_string(),
+                "USER_ID".to_string(),
+                "STATUS".to_string(),
+                "AMOUNT".to_string(),
+                "UPDATED_AT".to_string(),
+            ])
+        );
+
+        let mut opts = opts_left();
+        opts.apply_to = ApplyTo::Right;
+        opts.scheme = "duckdb";
+        opts.target_conn = "r";
+        opts.target_schema = Some("main");
+        opts.target_table = "orders";
+        let sql = render_sql_patch(&r, &opts).unwrap();
+
+        // INSERT takes the target (right) column names; every physical name
+        // appears exactly once and values stay positionally aligned.
+        let insert = sql
+            .lines()
+            .find(|l| l.starts_with("INSERT INTO"))
+            .expect("insert");
+        assert!(
+            insert.contains(
+                "(\"ID\", \"USER_ID\", \"STATUS\", \"AMOUNT\", \"UPDATED_AT\") \
+                 VALUES (2, 200, 'paid', 20.0, '2024-01-02 10:00:00')"
+            ),
+            "{insert}"
+        );
+
+        // UPDATE sets right-side names to the LEFT row's values.
+        let update = sql
+            .lines()
+            .find(|l| l.starts_with("UPDATE"))
+            .expect("update");
+        for want in [
+            "\"USER_ID\" = 100",
+            "\"STATUS\" = 'new'",
+            "\"AMOUNT\" = 10.5",
+            "\"UPDATED_AT\" = '2024-01-01 10:00:00'",
+            "WHERE \"ID\" = 1",
+        ] {
+            assert!(update.contains(want), "missing `{want}` in: {update}");
+        }
+        for banned in ["\"STATUS\" = 100", "\"AMOUNT\" = 'new'"] {
+            assert!(
+                !update.contains(banned),
+                "misaligned column/value `{banned}` in: {update}"
+            );
+        }
+    }
+
     fn report_keyless_naive() -> DiffReport {
         let mut r = report_keyed();
         r.strategy = "naivediff".into();

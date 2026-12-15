@@ -84,43 +84,53 @@ fn stamp_side_column_names(
     let mut left_names = Vec::with_capacity(row_columns.len());
     let mut right_names = Vec::with_capacity(row_columns.len());
     for (i, name) in row_columns.iter().enumerate() {
-        left_names.push(side_column_name(
-            name,
-            i,
-            key_len,
-            &ctx.left.plan.compare_columns,
-            &ctx.left_key_columns,
-            paired,
-            true,
-        ));
-        right_names.push(side_column_name(
-            name,
-            i,
-            key_len,
-            &ctx.right.plan.compare_columns,
-            &ctx.right_key_columns,
-            paired,
-            false,
-        ));
+        left_names.push(side_column_name(name, i, key_len, ctx, paired, true));
+        right_names.push(side_column_name(name, i, key_len, ctx, paired, false));
     }
     report.left_column_names = Some(left_names);
     report.right_column_names = Some(right_names);
 }
 
+/// Position of `name` in `columns`: exact match wins; otherwise a unique
+/// case-insensitive match. Mirrors `pairing::find_unique_ci` but returns
+/// the index, which is the space `right_of_left` is indexed in.
+fn unique_ci_position(columns: &[String], name: &str) -> Option<usize> {
+    if let Some(pos) = columns.iter().position(|c| c == name) {
+        return Some(pos);
+    }
+    let mut ci = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.eq_ignore_ascii_case(name));
+    match (ci.next(), ci.next()) {
+        (Some((pos, _)), None) => Some(pos),
+        _ => None,
+    }
+}
+
 /// Physical name of one report column on the target side. Keys resolve
-/// positionally through the side key lists; values walk the left plan's
-/// compare order and map to the other side via `right_of_left`. Falls back
-/// to a case-insensitive lookup in the side's compare columns, then to the
-/// report name itself.
+/// positionally through the side key lists; values are located by name in
+/// the LEFT plan's compare columns — the full index space `right_of_left`
+/// is indexed in — then mapped to the target side (directly for the left,
+/// through the pairing for the right). `index - key_len` is NOT a valid
+/// compare position: report value columns are compare-minus-key, a
+/// different index space (issue #135). Falls back to a case-insensitive
+/// lookup in the side's compare columns, then to the report name itself.
 fn side_column_name(
     report_name: &str,
     index: usize,
     key_len: usize,
-    target_compare_columns: &[String],
-    target_keys: &[String],
+    ctx: &strategy::DiffContext,
     paired: &pairing::Pairing,
     target_is_left: bool,
 ) -> String {
+    let left_compare_columns = &ctx.left.plan.compare_columns;
+    let target_compare_columns = if target_is_left {
+        left_compare_columns
+    } else {
+        &ctx.right.plan.compare_columns
+    };
+    let target_keys = ctx.side_key_columns(target_is_left);
     if index < key_len {
         // Key column: positional on this side, order matches the logical key.
         return target_keys
@@ -128,22 +138,23 @@ fn side_column_name(
             .cloned()
             .unwrap_or_else(|| report_name.to_string());
     }
-    let value_index = index - key_len;
-    if target_is_left {
-        // Report value order IS the left plan's compare order.
-        return target_compare_columns
-            .get(value_index)
-            .cloned()
-            .unwrap_or_else(|| report_name.to_string());
-    }
-    // Right side: map the left plan's compare position through the pairing.
-    if let Some(right_index) = paired
-        .right_of_left
-        .get(value_index)
-        .and_then(|r| *r)
-        .and_then(|index| target_compare_columns.get(index))
-    {
-        return right_index.clone();
+    if let Some(pos) = unique_ci_position(left_compare_columns, report_name) {
+        if target_is_left {
+            // Report value names are left-plan compare names.
+            return target_compare_columns
+                .get(pos)
+                .cloned()
+                .unwrap_or_else(|| report_name.to_string());
+        }
+        // Right side: map the left compare position through the pairing.
+        if let Some(right_index) = paired
+            .right_of_left
+            .get(pos)
+            .and_then(|r| *r)
+            .and_then(|index| target_compare_columns.get(index))
+        {
+            return right_index.clone();
+        }
     }
     target_compare_columns
         .iter()
@@ -1461,5 +1472,146 @@ mod emit_tests {
         let csv = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(csv.lines().count(), 6);
+    }
+}
+
+#[cfg(test)]
+mod side_column_name_tests {
+    use super::*;
+    use crate::backend::{DbConn, DbError, DbPool};
+    use crate::delta_diff::metadata::TablePlan;
+    use crate::delta_diff::report::{DiffReport, DiffSummary, PerfMetrics, RowPayload, TableRef};
+    use crate::delta_diff::strategy::{ConsistencyMode, DiffContext, SideCtx};
+    use chrono::Utc;
+
+    fn plan(key: &str, compare: &[&str]) -> TablePlan {
+        TablePlan {
+            aux: Default::default(),
+            key_unique: false,
+            url_scheme: "mysql".into(),
+            key_columns: vec![key.into()],
+            compare_columns: compare.iter().map(|c| (*c).to_string()).collect(),
+            norm_specs: vec![],
+            warnings: vec![],
+            key_specs: vec![],
+        }
+    }
+
+    fn report(key_columns: &[&str], value_columns: &[&str]) -> DiffReport {
+        DiffReport {
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+            left: TableRef {
+                connection: "l".into(),
+                schema: None,
+                table: "t".into(),
+            },
+            right: TableRef {
+                connection: "r".into(),
+                schema: None,
+                table: "t".into(),
+            },
+            strategy: "keyeddiff".into(),
+            consistency: "none".into(),
+            hash_algorithm: "md5".into(),
+            summary: DiffSummary::default(),
+            perf: PerfMetrics::default(),
+            shards: vec![],
+            sample_diffs: vec![],
+            warnings: vec![],
+            row_payload: RowPayload::Columns,
+            key_columns: key_columns.iter().map(|c| (*c).to_string()).collect(),
+            value_columns: value_columns.iter().map(|c| (*c).to_string()).collect(),
+            column_data_types: vec![],
+            modified_columns: None,
+            left_column_names: None,
+            right_column_names: None,
+            ident_quote: '"',
+            ident_scheme: String::new(),
+            backslash_escape: false,
+        }
+    }
+
+    fn side(name: &str, plan: TablePlan) -> SideCtx {
+        SideCtx {
+            connection_name: name.into(),
+            schema: None,
+            table: "t".into(),
+            plan,
+        }
+    }
+
+    fn dummy_pool() -> std::sync::Arc<dyn DbPool> {
+        struct P;
+        #[async_trait::async_trait]
+        impl DbPool for P {
+            async fn acquire(&self) -> Result<Box<dyn DbConn + Send>, DbError> {
+                Err(DbError::unsupported("dummy"))
+            }
+        }
+        std::sync::Arc::new(P)
+    }
+
+    fn ctx(
+        left: TablePlan,
+        right: TablePlan,
+        left_keys: &[&str],
+        right_keys: &[&str],
+    ) -> DiffContext {
+        DiffContext {
+            left: side("l", left),
+            right: side("r", right),
+            left_pool: dummy_pool(),
+            right_pool: dummy_pool(),
+            key_column: "id".into(),
+            key_columns: vec!["id".into()],
+            left_key_columns: left_keys.iter().map(|c| (*c).to_string()).collect(),
+            right_key_columns: right_keys.iter().map(|c| (*c).to_string()).collect(),
+            filter: None,
+            incremental: None,
+            bisection_factor: 32,
+            bisection_threshold: 16384,
+            sample_limit: 1000,
+            threads: 4,
+            consistency: ConsistencyMode::None,
+            recheck: false,
+            route_warnings: vec![],
+            checkpoint: None,
+            iblt_capacity: 65536,
+            fetch_all_threshold: 4096,
+            naive_max_rows: 4096,
+            strict: false,
+            summary_only: false,
+            same_connection: false,
+            scns: std::sync::OnceLock::new(),
+            verbose: false,
+            minus_max_cells: crate::delta_diff::cmd::DEFAULT_MINUS_MAX_CELLS,
+        }
+    }
+
+    /// Key column sits mid-table (compare order b, id, amt), not first:
+    /// report value columns are compare-minus-key, a different index space
+    /// than the full compare_columns that `right_of_left` indexes.
+    #[test]
+    fn side_column_names_follow_compare_positions_when_key_is_not_first() {
+        let left_plan = plan("id", &["b", "id", "amt"]);
+        let right_plan = plan("ID", &["AMT", "B", "ID"]);
+        let paired = pairing::pair_plans(&left_plan, &right_plan);
+        // compare [b,id,amt] minus key id -> values [b, amt]; row = [id, b, amt]
+        let mut report = report(&["id"], &["b", "amt"]);
+        let ctx = ctx(left_plan, right_plan, &["id"], &["ID"]);
+
+        stamp_side_column_names(&mut report, &ctx, &paired);
+
+        assert_eq!(
+            report.left_column_names.as_deref(),
+            Some(&["id".to_string(), "b".to_string(), "amt".to_string()][..]),
+            "left names must resolve through the left compare positions"
+        );
+        assert_eq!(
+            report.right_column_names.as_deref(),
+            Some(&["ID".to_string(), "B".to_string(), "AMT".to_string()][..]),
+            "right names must map left compare positions through right_of_left"
+        );
     }
 }

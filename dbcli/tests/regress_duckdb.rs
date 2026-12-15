@@ -236,4 +236,163 @@ mod tests {
             json!(0)
         );
     }
+
+    // ── Issue #135: SQL-patch column names must track the compare-column
+    // positions, not value_index = report_index - key_len ──
+    //
+    // orders(id, user_id, status, amount, updated_at) with key=id. Before the
+    // fix, stamp_side_column_names shifted every value column one slot left
+    // (the key occupies compare_columns[0]), so the exported patch wrote
+    // "id"/"user_id"/... onto the wrong identifiers — e.g. the INSERT column
+    // list contained "id" twice and dropped "updated_at".
+
+    const ORDERS_DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, \
+         user_id INTEGER, status VARCHAR, amount DECIMAL(10,2), updated_at TIMESTAMP)";
+
+    fn delta_diff_patch_command(
+        home: &std::path::Path,
+        left_url: &str,
+        right_url: &str,
+        patch_path: &std::path::Path,
+    ) -> std::process::Command {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_hepta_dbcli"));
+        cmd.env("HOME", home).env_remove("HEPTA_DBCLI_URL").args([
+            "delta-diff",
+            "--left-url",
+            left_url,
+            "--right-url",
+            right_url,
+            "--table",
+            "orders",
+            "--key",
+            "id",
+            "--strategy",
+            "keyeddiff",
+            "--consistency",
+            "none",
+            "--export",
+            patch_path.to_str().expect("patch path utf8"),
+            "--apply-to",
+            "right",
+        ]);
+        cmd
+    }
+
+    #[tokio::test]
+    async fn delta_diff_sql_patch_aligns_column_names_with_row_payload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left_path = dir.path().join("left.duckdb");
+        let right_path = dir.path().join("right.duckdb");
+        {
+            let boot = duckdb::Connection::open(&left_path).expect("bootstrap left");
+            boot.execute_batch(&format!(
+                "{ORDERS_DDL};
+                 INSERT INTO orders VALUES
+                   (1, 100, 'new',    10.50, TIMESTAMP '2024-01-01 10:00:00'),
+                   (2, 200, 'paid',   20.00, TIMESTAMP '2024-01-02 10:00:00'),
+                   (3, 300, 'new',    30.00, TIMESTAMP '2024-01-03 10:00:00');"
+            ))
+            .expect("left fixture");
+        }
+        {
+            let boot = duckdb::Connection::open(&right_path).expect("bootstrap right");
+            boot.execute_batch(&format!(
+                "{ORDERS_DDL};
+                 INSERT INTO orders VALUES
+                   (1, 101, 'paid',   11.25, TIMESTAMP '2024-01-01 11:00:00'),
+                   (3, 300, 'new',    30.00, TIMESTAMP '2024-01-03 10:00:00'),
+                   (4, 400, 'new',    40.00, TIMESTAMP '2024-01-04 10:00:00');"
+            ))
+            .expect("right fixture");
+        }
+
+        let patch_path = dir.path().join("patch.sql");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("home dir");
+        let left_url = format!("duckdb://{}", left_path.display());
+        let right_url = format!("duckdb://{}", right_path.display());
+        let out = delta_diff_patch_command(&home, &left_url, &right_url, &patch_path)
+            .output()
+            .expect("spawn delta-diff");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "diff expected exit 1\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+
+        // 差异计算本身正确：1 Modified (id=1) + 1 MissingRight (id=2) +
+        // 1 MissingLeft (id=4)。错位只发生在导出配对。
+        for (key, want) in [
+            ("missing_left", "1"),
+            ("missing_right", "1"),
+            ("modified", "1"),
+        ] {
+            assert!(
+                stdout.lines().any(|l| {
+                    let tokens: Vec<&str> = l.split_whitespace().collect();
+                    tokens.contains(&key) && tokens.contains(&want)
+                }),
+                "summary must report {key}={want}\nstdout:\n{stdout}"
+            );
+        }
+
+        let sql = std::fs::read_to_string(&patch_path).expect("patch.sql written");
+
+        // INSERT (MissingRight id=2 → into right): column list must be the
+        // five physical names exactly once each, values aligned by position.
+        let inserts: Vec<&str> = sql
+            .lines()
+            .filter(|l| l.starts_with("INSERT INTO"))
+            .collect();
+        assert_eq!(inserts.len(), 1, "{sql}");
+        assert!(
+            inserts[0].contains(
+                "INSERT INTO \"main\".\"orders\" \
+                 (\"id\", \"user_id\", \"status\", \"amount\", \"updated_at\")"
+            ),
+            "insert column list must not duplicate or drop columns: {}",
+            inserts[0]
+        );
+        assert!(
+            inserts[0].contains("VALUES (2, 200, 'paid', 20, '2024-01-02 10:00:00')"),
+            "insert values must align with the column list: {}",
+            inserts[0]
+        );
+
+        // UPDATE (Modified id=1 → right takes left values): each SET pairs
+        // the right-side column name with the left-side value of matching
+        // type — no shifted identifiers.
+        let update = sql
+            .lines()
+            .find(|l| l.starts_with("UPDATE"))
+            .expect("update statement");
+        for want in [
+            "\"user_id\" = 100",
+            "\"status\" = 'new'",
+            "\"amount\" = 10.5",
+            "\"updated_at\" = '2024-01-01 10:00:00'",
+            "WHERE \"id\" = 1",
+        ] {
+            assert!(update.contains(want), "missing `{want}` in: {update}");
+        }
+        for banned in [
+            "\"status\" = 100",
+            "\"amount\" = 'new'",
+            "\"user_id\" = 'new'",
+        ] {
+            assert!(
+                !update.contains(banned),
+                "column/value type misalignment `{banned}` in: {update}"
+            );
+        }
+
+        // DELETE (MissingLeft id=4 → delete from right).
+        assert!(
+            sql.lines()
+                .any(|l| l.starts_with("DELETE FROM \"main\".\"orders\" WHERE \"id\" = 4;")),
+            "{sql}"
+        );
+    }
 }
