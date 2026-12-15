@@ -599,6 +599,19 @@ async fn run_train(
             );
         }
 
+        // Issue #136: record the columns that are individually unique
+        // (single-column unique/primary index) so generation can tell a
+        // referenced *key* — uniqueness is mandatory for an FK-enforced
+        // load — apart from an ordinary referenced column.
+        model.unique_columns = {
+            let mut unique =
+                cmd::reconcile_primary_key(cmd::parse_unique_columns(&idx_result), &result.columns);
+            unique.retain(|name| model.columns.contains_key(name));
+            unique.sort();
+            unique.dedup();
+            unique
+        };
+
         // PII columns are anonymized before anything is written (issue #71):
         // the model loses their observed dictionary/range and leaves the
         // correlation matrix, and the profile drops their top values. Foreign
@@ -1282,7 +1295,21 @@ async fn run_report(options: ReportRunOptions, config_path: Option<String>) -> R
                 Some(rules) => rules.clone(),
                 None => rules_from_models(&models, options.rows),
             };
-            let rows_per_table = models.keys().map(|t| (t.clone(), options.rows)).collect();
+            // Issue #136: a per-table `rows` in the rules wins over the
+            // global --rows; the global value is only the default for tables
+            // the rules leave unconfigured.
+            let rows_per_table = models
+                .keys()
+                .map(|table| {
+                    let rows = generated_rules
+                        .tables
+                        .iter()
+                        .find(|rule| &rule.name == table)
+                        .and_then(|rule| rule.rows)
+                        .unwrap_or(options.rows);
+                    (table.clone(), rows)
+                })
+                .collect();
             let data = crate::synth::generator::generate(
                 &models,
                 &generated_rules,
@@ -1658,6 +1685,7 @@ mod tests {
                 column_order: vec![],
                 correlation: vec![],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         std::fs::write(
@@ -1949,6 +1977,7 @@ mod tests {
                 column_order: vec!["amount".to_string(), "kind".to_string()],
                 correlation: vec![],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         }
     }
@@ -2223,6 +2252,7 @@ mod tests {
                 column_order: columns.iter().map(|(n, _)| n.to_string()).collect(),
                 correlation: vec![],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         }
     }
@@ -2692,5 +2722,201 @@ mod tests {
             "id-card generator collapsed to {} distinct values out of 100k",
             unique.len()
         );
+    }
+
+    /// Single integer-column model for the report fixtures: `id`-like key
+    /// columns with an explicit [1, key_max] grid (issue #136).
+    fn int_key_report_model(
+        table: &str,
+        column: &str,
+        is_key: bool,
+        key_max: f64,
+    ) -> crate::synth::model::TableModel {
+        use crate::synth::marginal::{Marginal, NormalParams};
+        use crate::synth::model::{ColumnModel, CopulaInfo, LogicalType, Provenance, TableModel};
+        let mut columns = HashMap::new();
+        columns.insert(
+            column.to_string(),
+            ColumnModel {
+                logical_type: LogicalType::Numerical,
+                rounding: Some(0),
+                datetime_epoch: None,
+                decimal_scale: None,
+                datetime_format: None,
+                min: Some(1.0),
+                max: Some(key_max),
+                null_rate: None,
+                marginal: Marginal::Normal(NormalParams {
+                    loc: key_max / 2.0,
+                    scale: key_max / 20.0,
+                }),
+                ..Default::default()
+            },
+        );
+        TableModel {
+            version: 1,
+            table: table.to_string(),
+            dialect: "mysql".to_string(),
+            schema: None,
+            provenance: Provenance {
+                source: "test".to_string(),
+                converter_version: None,
+                sdv_version: None,
+                truncated: false,
+                trained_rows: None,
+            },
+            pk: if is_key {
+                vec![column.to_string()]
+            } else {
+                vec![]
+            },
+            unique_columns: if is_key {
+                vec![column.to_string()]
+            } else {
+                vec![]
+            },
+            columns,
+            copula: CopulaInfo {
+                column_order: vec![column.to_string()],
+                correlation: vec![vec![1.0]],
+            },
+            fk_cardinality: Default::default(),
+        }
+    }
+
+    /// users/orders fixture for the issue #136 `synth report` regression:
+    /// small-grid integer parent key, non-unique child FK, per-table rows.
+    fn fk_report_fixture(
+        tag: &str,
+        user_rows: u32,
+        order_rows: u32,
+        key_max: f64,
+    ) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("synth-report-fk-{tag}"));
+        let models_dir = root.join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        int_key_report_model("users", "id", true, key_max)
+            .save(&models_dir.join("users.model.json"))
+            .unwrap();
+        int_key_report_model("orders", "user_id", false, key_max)
+            .save(&models_dir.join("orders.model.json"))
+            .unwrap();
+        let rules = format!(
+            "version: \"1\"\ntables:\n  - name: users\n    rows: {user_rows}\n    relationships: []\n  - name: orders\n    rows: {order_rows}\n    relationships:\n      - pk: user_id\n        references: [users.id]\n        pool_strategy: !projection\n          unique: false\n"
+        );
+        let rules_path = root.join("rules.yaml");
+        std::fs::write(&rules_path, rules).unwrap();
+        (models_dir, rules_path)
+    }
+
+    #[tokio::test]
+    async fn report_without_data_honors_per_table_rule_rows() {
+        // Issue #136: `synth report` without --data must not let the global
+        // --rows clobber per-table `rows` in the rules file.
+        let (models_dir, rules_path) = fk_report_fixture("rows", 50, 120, 100.0);
+        let output = std::env::temp_dir().join("synth-report-fk-rows.json");
+
+        run_report(
+            ReportRunOptions {
+                models: models_dir.to_string_lossy().to_string(),
+                data: None,
+                rules: Some(rules_path.to_string_lossy().to_string()),
+                against_db: None,
+                rows: 10,
+                seed: Some(1),
+                output: Some(output.to_string_lossy().to_string()),
+                min_score: None,
+                strict: false,
+            },
+            None,
+        )
+        .await
+        .expect("report must generate on the fly with rule rows honored");
+
+        let report: crate::synth::quality::QualityReport =
+            serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
+        let rows_of = |table: &str| {
+            report
+                .tables
+                .iter()
+                .find(|t| t.table == table)
+                .unwrap_or_else(|| panic!("missing table {table}"))
+                .rows
+        };
+        assert_eq!(rows_of("users"), 50, "rules rows must beat --rows 10");
+        assert_eq!(rows_of("orders"), 120, "rules rows must beat --rows 10");
+
+        std::fs::remove_dir_all(models_dir.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn report_without_data_surfaces_key_capacity_precheck() {
+        // Issue #136 reproduction shape: the parent key's [min, max] grid
+        // (100 values) cannot cover the requested 150 rows, so generation
+        // must fail fast with the capacity — not after 10k redraws.
+        let (models_dir, rules_path) = fk_report_fixture("capacity", 150, 10, 100.0);
+
+        let err = run_report(
+            ReportRunOptions {
+                models: models_dir.to_string_lossy().to_string(),
+                data: None,
+                rules: Some(rules_path.to_string_lossy().to_string()),
+                against_db: None,
+                rows: 10,
+                seed: Some(1),
+                output: None,
+                min_score: None,
+                strict: false,
+            },
+            None,
+        )
+        .await
+        .expect_err("150 unique keys cannot come from a 100-value grid");
+        assert!(err.contains("users.id"), "error: {err}");
+        assert!(err.contains("at most 100"), "error: {err}");
+
+        std::fs::remove_dir_all(models_dir.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn report_without_data_generates_fk_at_issue_scale() {
+        // Issue #136 original reproduction: a small-sample model plus
+        // users=1000 / orders=5000 with `orders.user_id → users.id` must
+        // generate — the parent key fills its [min, max] grid instead of
+        // dying after 10k redraws.
+        let (models_dir, rules_path) = fk_report_fixture("scale", 1000, 5000, 2000.0);
+        let output = std::env::temp_dir().join("synth-report-fk-scale.json");
+
+        run_report(
+            ReportRunOptions {
+                models: models_dir.to_string_lossy().to_string(),
+                data: None,
+                rules: Some(rules_path.to_string_lossy().to_string()),
+                against_db: None,
+                rows: 10,
+                seed: Some(1),
+                output: Some(output.to_string_lossy().to_string()),
+                min_score: None,
+                strict: false,
+            },
+            None,
+        )
+        .await
+        .expect("issue-scale FK load must generate without redraw exhaustion");
+
+        let report: crate::synth::quality::QualityReport =
+            serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
+        let rows_of = |table: &str| {
+            report
+                .tables
+                .iter()
+                .find(|t| t.table == table)
+                .unwrap_or_else(|| panic!("missing table {table}"))
+                .rows
+        };
+        assert_eq!(rows_of("users"), 1000);
+        assert_eq!(rows_of("orders"), 5000);
+
+        std::fs::remove_dir_all(models_dir.parent().unwrap()).ok();
     }
 }

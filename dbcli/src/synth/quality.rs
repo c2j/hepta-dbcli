@@ -1085,6 +1085,7 @@ mod tests {
                 column_order: columns.iter().map(|(n, _, _)| n.to_string()).collect(),
                 correlation: vec![],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         }
     }

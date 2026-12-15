@@ -417,7 +417,9 @@ fn generate_with(
                             .ok_or_else(|| {
                                 format!(
                                     "table '{}': unique FK '{}' exhausted its parent pool \
-                                 ({} parent rows); reduce row count or set unique: false",
+                                 ({} parent rows); reduce this table's row count, raise the \
+                                 parent table's row count, or set unique: false on this \
+                                 relationship's pool_strategy",
                                     table_name, rel.column, rel.pool_size
                                 )
                             })?
@@ -473,15 +475,20 @@ fn generate_with(
             rows.push(row);
         }
 
-        // Referenced columns get rejection-redraw until every value is
-        // distinct; a duplicated parent key cannot be FK-loaded downstream.
+        // Referenced *key* columns (single-column PK or unique index) get
+        // rejection-redraw until every value is distinct; a duplicated
+        // parent key cannot be FK-loaded downstream. Ordinary referenced
+        // columns keep their drawn values — nothing requires them to be
+        // unique (issue #136).
         for (col_idx, col_name) in column_order.iter().enumerate() {
             if modeled_assignments.contains_key(col_name) {
                 // The row count and the per-parent counts come from the learned
                 // distribution; forcing uniqueness would destroy it.
                 continue;
             }
-            if !referenced_targets.contains(&format!("{}.{}", table_name, col_name)) {
+            if !referenced_targets.contains(&format!("{}.{}", table_name, col_name))
+                || !is_unique_key_column(model, col_name)
+            {
                 continue;
             }
             let column_model = model.columns.get(col_name);
@@ -510,6 +517,26 @@ fn generate_with(
                         ));
                     }
                 }
+                // Bounded numeric/datetime marginals: the on-grid capacity
+                // inside [min, max] is the hard ceiling for unique values —
+                // fail fast instead of spinning redraws (issue #136).
+                if pii_provider.is_none() {
+                    if let Some(domain) =
+                        bounded_domain(model, col_name, config.enforce_min_max_values)
+                    {
+                        if domain.capacity < row_count {
+                            return Err(format!(
+                                "referenced column '{}.{}' can supply at most {} unique \
+                                 value(s) inside its trained range but {} rows are \
+                                 requested; unique parent keys are impossible — reduce \
+                                 this table's rows (rules.{}.rows) or the global --rows, \
+                                 or retrain with a larger train --sample to widen the \
+                                 value space",
+                                table_name, col_name, domain.capacity, row_count, table_name
+                            ));
+                        }
+                    }
+                }
             } else {
                 let pool = rel_pools
                     .iter()
@@ -526,6 +553,20 @@ fn generate_with(
                     ));
                 }
             }
+            let fk_pool_values = fk_pool_column.as_ref().and_then(|_| {
+                rel_pools
+                    .iter()
+                    .find(|r| &r.column == col_name)
+                    .map(|r| r.pool.distinct_values())
+            });
+            let mut fill = uniqueness_fill(
+                column_model,
+                fk_pool_values,
+                model,
+                col_name,
+                config.enforce_min_max_values,
+            );
+            let mut redraw_limit = 1_000usize;
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for row in &mut rows {
                 let current = &mut row[col_idx];
@@ -559,15 +600,29 @@ fn generate_with(
                         *current = candidate;
                         break;
                     }
-                    if attempts >= 10_000 {
-                        return Err(format!(
-                            "referenced column '{}.{}' exhausted its value space after \
-                             {attempts} redraws; duplicated parent keys cannot satisfy an \
-                             FK-enforced load — if this column is continuous, raise the \
-                             parent table's row count or its value space (train --sample / \
-                             explicit values pool); otherwise set unique: false",
-                            table_name, col_name
-                        ));
+                    if attempts >= redraw_limit {
+                        // Marginal redraws are not converging; hand out the
+                        // next unused value from the enumerable domain
+                        // (categorical levels, FK pool, bounded min/max
+                        // grid) instead of burning the whole budget
+                        // (issue #136). Once the fill engages the marginal
+                        // has proven unable to help, so later duplicates
+                        // only get a short redraw window.
+                        if let Some(value) = fill.as_mut().and_then(|f| f.next_unseen(&mut seen)) {
+                            *current = value;
+                            redraw_limit = 32;
+                            break;
+                        }
+                        if attempts >= 10_000 {
+                            return Err(format!(
+                                "referenced column '{}.{}' exhausted its value space after \
+                                 {attempts} redraws; duplicated parent keys cannot satisfy an \
+                                 FK-enforced load — reduce this table's rows (rules.{}.rows or \
+                                 the global --rows) or retrain with a larger train --sample to \
+                                 widen the learned value space",
+                                table_name, col_name, table_name
+                            ));
+                        }
                     }
                 }
             }
@@ -761,6 +816,224 @@ fn sample_uniqueness_value(
         rng.gen::<f64>(),
         guard.config.enforce_min_max_values,
     )
+}
+
+/// True when `column` is an individually unique key of `model`: the single
+/// primary-key column or a column covered by a single-column unique index
+/// recorded at train time (issue #136). Members of a composite key are not
+/// individually unique, and ordinary referenced columns are not keys at
+/// all — neither must be forced unique per row.
+fn is_unique_key_column(model: &TableModel, column: &str) -> bool {
+    (model.pk.len() == 1 && model.pk[0] == column)
+        || model.unique_columns.iter().any(|c| c == column)
+}
+
+/// The on-grid points a clipped, quantized marginal draw can land on inside
+/// the trained `[min, max]`. `capacity` counts them; [`Self::next_unseen`]
+/// hands them out in order so uniqueness can be filled deterministically
+/// instead of spinning redraws (issue #136).
+struct BoundedDomain {
+    capacity: usize,
+    cursor: usize,
+    kind: DomainKind,
+}
+
+enum DomainKind {
+    /// Integer grid: `lo + index`.
+    Int { lo: f64 },
+    /// Decimal grid: `quantize(lo + index * step, scale)`.
+    Decimal { lo: f64, step: f64, scale: u8 },
+    /// Datetime grid: `lo` is aligned down to the format's step so every
+    /// renderable value in range is reachable; `format: None` emits the raw
+    /// epoch like `gen_column_value` does for unformatted datetimes.
+    Datetime {
+        lo: f64,
+        step: f64,
+        format: Option<String>,
+    },
+}
+
+impl BoundedDomain {
+    fn value_at(&self, index: usize) -> Option<Value> {
+        match &self.kind {
+            DomainKind::Int { lo } => Some(Value::from((lo + index as f64) as i64)),
+            DomainKind::Decimal { lo, step, scale } => {
+                Some(Value::from(quantize(lo + index as f64 * step, *scale)))
+            }
+            DomainKind::Datetime { lo, step, format } => {
+                let epoch = lo + index as f64 * step;
+                match format {
+                    Some(fmt) => {
+                        crate::synth::datetime::format_epoch(epoch, fmt).map(Value::String)
+                    }
+                    None => Some(Value::from(epoch)),
+                }
+            }
+        }
+    }
+
+    /// Next domain value not already in `seen`, advancing the cursor past
+    /// every candidate tried. `None` once the domain is exhausted.
+    fn next_unseen(&mut self, seen: &mut std::collections::HashSet<String>) -> Option<Value> {
+        while self.cursor < self.capacity {
+            let index = self.cursor;
+            self.cursor += 1;
+            if let Some(value) = self.value_at(index) {
+                if seen.insert(value.to_string()) {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Bounded unique-value domain of a marginal column, or `None` when the
+/// marginal can produce effectively unlimited distinct values: continuous
+/// numeric without `decimal_scale`, missing min/max, categorical levels
+/// (enumerated separately), or `enforce_min_max_values` turned off (the
+/// draw is then unclipped and the trained range no longer bounds it).
+fn bounded_domain(
+    model: &TableModel,
+    column: &str,
+    enforce_min_max: bool,
+) -> Option<BoundedDomain> {
+    if !enforce_min_max {
+        return None;
+    }
+    let col = model.columns.get(column)?;
+    if matches!(
+        col.marginal,
+        crate::synth::marginal::Marginal::Categorical(_)
+    ) {
+        return None;
+    }
+    let (min, max) = (col.min?, col.max?);
+    if !min.is_finite() || !max.is_finite() || max < min {
+        return None;
+    }
+    let capacity = |count: f64| -> Option<usize> {
+        if !count.is_finite() || count < 1.0 || count > usize::MAX as f64 {
+            return None;
+        }
+        Some(count as usize)
+    };
+    match col.logical_type {
+        crate::synth::model::LogicalType::Numerical => match col.rounding {
+            Some(0) => {
+                let (lo, hi) = grid_bounds(min, max, 0);
+                Some(BoundedDomain {
+                    capacity: capacity(hi - lo + 1.0)?,
+                    cursor: 0,
+                    kind: DomainKind::Int { lo },
+                })
+            }
+            _ => {
+                let scale = col.decimal_scale?;
+                let step = 10f64.powi(-(scale as i32));
+                let (lo, hi) = grid_bounds(min, max, scale);
+                if lo
+                    .partial_cmp(&hi)
+                    .is_none_or(|ord| ord == std::cmp::Ordering::Greater)
+                {
+                    return None;
+                }
+                Some(BoundedDomain {
+                    capacity: capacity(((hi - lo) / step).round() + 1.0)?,
+                    cursor: 0,
+                    kind: DomainKind::Decimal { lo, step, scale },
+                })
+            }
+        },
+        crate::synth::model::LogicalType::Datetime => {
+            let step = col
+                .datetime_format
+                .as_deref()
+                .map(datetime_step_seconds)
+                .unwrap_or(1.0);
+            if step <= 0.0 {
+                return None;
+            }
+            // Align `lo` down to the step lattice (e.g. midnight for a
+            // date-only format) so the lattice covers every renderable
+            // value in [min, max], not just one phase of it.
+            let lo = min - min.rem_euclid(step);
+            Some(BoundedDomain {
+                capacity: capacity(((max - lo) / step).floor() + 1.0)?,
+                cursor: 0,
+                kind: DomainKind::Datetime {
+                    lo,
+                    step,
+                    format: col.datetime_format.clone(),
+                },
+            })
+        }
+        crate::synth::model::LogicalType::Categorical => None,
+    }
+}
+
+/// Deterministic source of still-unused values for the uniqueness fill:
+/// either the enumerable domain (categorical levels, FK pool distinct
+/// values, bounded min/max grid) or nothing for effectively unbounded
+/// sources (continuous marginals, PII providers).
+enum UniqueFill {
+    List { values: Vec<Value>, cursor: usize },
+    Grid(BoundedDomain),
+}
+
+impl UniqueFill {
+    fn next_unseen(&mut self, seen: &mut std::collections::HashSet<String>) -> Option<Value> {
+        match self {
+            UniqueFill::List { values, cursor } => {
+                while *cursor < values.len() {
+                    let value = values[*cursor].clone();
+                    *cursor += 1;
+                    if seen.insert(value.to_string()) {
+                        return Some(value);
+                    }
+                }
+                None
+            }
+            UniqueFill::Grid(domain) => domain.next_unseen(seen),
+        }
+    }
+}
+
+/// Domain enumeration for one referenced key column, mirroring the order
+/// `gen_column_value`/the FK pool would produce values.
+fn uniqueness_fill(
+    column_model: Option<&crate::synth::model::ColumnModel>,
+    fk_pool_values: Option<Vec<Value>>,
+    model: &TableModel,
+    column: &str,
+    enforce_min_max: bool,
+) -> Option<UniqueFill> {
+    if let Some(values) = fk_pool_values {
+        return Some(UniqueFill::List { values, cursor: 0 });
+    }
+    let column_model = column_model?;
+    if column_model.pii.is_some() {
+        return None;
+    }
+    if let crate::synth::marginal::Marginal::Categorical(p) = &column_model.marginal {
+        let numerical = matches!(
+            column_model.logical_type,
+            crate::synth::model::LogicalType::Numerical
+        );
+        let values = p
+            .values
+            .iter()
+            .map(|value| {
+                if numerical {
+                    numeric_value_or_string(value.clone())
+                } else {
+                    Value::String(value.clone())
+                }
+            })
+            .collect();
+        return Some(UniqueFill::List { values, cursor: 0 });
+    }
+    bounded_domain(model, column, enforce_min_max).map(UniqueFill::Grid)
 }
 
 /// Number of distinct values the learned marginal can produce, when that is
@@ -3012,6 +3285,7 @@ mod tests {
                 column_order: vec![column.to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         }
     }
@@ -3068,6 +3342,7 @@ mod tests {
                 column_order: vec![column.to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         }
     }
@@ -3199,6 +3474,7 @@ mod tests {
                     column_order: vec![column.to_string()],
                     correlation: vec![vec![1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             }
         }
@@ -3340,6 +3616,7 @@ mod tests {
                 column_order: vec!["id".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
 
@@ -3376,6 +3653,7 @@ mod tests {
                 column_order: vec!["parent_id".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
 
@@ -3498,6 +3776,7 @@ mod tests {
                 column_order: vec!["fk".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let models = HashMap::from([("child".to_string(), model)]);
@@ -3552,6 +3831,7 @@ mod tests {
                 column_order: vec!["fk".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let models = HashMap::from([("child".to_string(), model)]);
@@ -3614,6 +3894,7 @@ mod tests {
                 column_order: vec!["fk".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let models = HashMap::from([("child".to_string(), model)]);
@@ -3666,6 +3947,7 @@ mod tests {
                 column_order: vec!["k".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let mut models = HashMap::new();
@@ -3737,6 +4019,7 @@ mod tests {
                     column_order: vec![column.to_string()],
                     correlation: vec![vec![1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             }
         }
@@ -3819,6 +4102,7 @@ mod tests {
                 column_order: vec!["id".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let mut models = HashMap::new();
@@ -3848,6 +4132,369 @@ mod tests {
         assert!(
             err.contains("parent.id"),
             "error must name the column: {err}"
+        );
+    }
+
+    #[test]
+    fn referenced_column_exhaustion_error_names_working_remedies() {
+        // Issue #136: the redraw-exhaustion error used to end with "otherwise
+        // set unique: false". `unique` only exists on a relationship's
+        // pool_strategy and governs the *child* FK column, so on a referenced
+        // parent key the advice cannot work — rules.rs V3 and the phase-4
+        // guard reject every pinning field there anyway. The message must
+        // point at the levers that do work: fewer rows for this table, or a
+        // wider learned value space via a larger train --sample.
+        let mut columns = HashMap::new();
+        columns.insert(
+            "id".to_string(),
+            ColumnModel {
+                logical_type: LogicalType::Numerical,
+                rounding: Some(0),
+                datetime_epoch: None,
+                decimal_scale: None,
+                datetime_format: None,
+                marginal: Marginal::Normal(NormalParams {
+                    loc: 0.0,
+                    scale: 0.01,
+                }),
+                ..Default::default()
+            },
+        );
+        let parent = TableModel {
+            version: 1,
+            table: "parent".to_string(),
+            dialect: "mysql".to_string(),
+            schema: None,
+            provenance: Provenance {
+                source: "test".to_string(),
+                converter_version: None,
+                sdv_version: None,
+                truncated: false,
+                trained_rows: None,
+            },
+            pk: vec!["id".to_string()],
+            columns,
+            copula: CopulaInfo {
+                column_order: vec!["id".to_string()],
+                correlation: vec![vec![1.0]],
+            },
+            unique_columns: Vec::new(),
+            fk_cardinality: Default::default(),
+        };
+        let mut models = HashMap::new();
+        models.insert("parent".to_string(), parent);
+        models.insert("child".to_string(), int_key_model("child", "id", 0.0));
+
+        let mut parent_rule = single_rule("parent", vec![]);
+        parent_rule.rows = Some(200);
+        let child_rule = single_rule(
+            "child",
+            vec![Relationship {
+                pk: "id".to_string(),
+                references: vec!["parent.id".to_string()],
+                pool_strategy: PoolStrategy::Projection { unique: false },
+                null_label: "null".to_string(),
+                cardinality: Default::default(),
+                derive: Vec::new(),
+            }],
+        );
+        let rules = SynthRules {
+            version: "1".to_string(),
+            tables: vec![parent_rule, child_rule],
+        };
+
+        let err = generate(&models, &rules, &GeneratorConfig::default())
+            .expect_err("exhausted value space must error");
+        assert!(
+            err.contains("parent.id"),
+            "error must name the column: {err}"
+        );
+        assert!(
+            !err.contains("unique: false"),
+            "error must not suggest unique: false on a referenced parent key: {err}"
+        );
+        assert!(
+            err.contains("--rows") && err.contains("train --sample"),
+            "error should name the rows/retrain remedies: {err}"
+        );
+    }
+
+    #[test]
+    fn unique_fk_pool_exhaustion_error_scopes_unique_false_to_the_relationship() {
+        // Issue #136: the draw-time FK-pool error ended with a bare
+        // "set unique: false", which reads like advice about the parent key.
+        // The flag that actually helps is this relationship's
+        // pool_strategy `unique` (child-side reuse of parent keys), so the
+        // message must say so and keep the parent-row remedy.
+        //
+        // The preflight demand estimate uses the rule null_rate, but a
+        // referenced FK column has its effective null rate forced to 0, so
+        // demand is underestimated and this draw-time error stays reachable:
+        // b.a_id is referenced by c, b asks for 30 unique draws against a's
+        // 3-value pool while the preflight only budgets 3 (30 * (1 - 0.9)).
+        let mut models = HashMap::new();
+        models.insert("a".to_string(), numerical_model("a", "id", 0.0, 1.0));
+        models.insert("b".to_string(), int_key_model("b", "a_id", 0.0));
+
+        let mut a_rule = single_rule("a", vec![]);
+        a_rule.rows = Some(3);
+        let mut b_columns = HashMap::new();
+        b_columns.insert(
+            "a_id".to_string(),
+            ColumnRule {
+                null_rate: Some(0.9),
+                ..Default::default()
+            },
+        );
+        let mut b_rule = single_rule(
+            "b",
+            vec![Relationship {
+                pk: "a_id".to_string(),
+                references: vec!["a.id".to_string()],
+                pool_strategy: PoolStrategy::Projection { unique: true },
+                null_label: "null".to_string(),
+                cardinality: Default::default(),
+                derive: Vec::new(),
+            }],
+        );
+        b_rule.rows = Some(30);
+        b_rule.columns = b_columns;
+        let c_rule = single_rule(
+            "c",
+            vec![Relationship {
+                pk: "b_a_id".to_string(),
+                references: vec!["b.a_id".to_string()],
+                pool_strategy: PoolStrategy::Projection { unique: false },
+                null_label: "null".to_string(),
+                cardinality: Default::default(),
+                derive: Vec::new(),
+            }],
+        );
+        let rules = SynthRules {
+            version: "1".to_string(),
+            tables: vec![a_rule, b_rule, c_rule],
+        };
+
+        let err = generate(&models, &rules, &GeneratorConfig::default())
+            .expect_err("unique FK pool exhaustion must error");
+        assert!(err.contains("exhausted its parent pool"), "error: {err}");
+        assert!(
+            err.contains("pool_strategy"),
+            "error should scope unique: false to the relationship flag: {err}"
+        );
+        assert!(
+            err.contains("parent table's row count"),
+            "error should offer raising the parent row count: {err}"
+        );
+    }
+
+    /// Single integer-key column model with an explicit [min, max] grid.
+    fn int_range_model(table: &str, column: &str, min: f64, max: f64) -> TableModel {
+        let mut columns = HashMap::new();
+        columns.insert(
+            column.to_string(),
+            ColumnModel {
+                logical_type: LogicalType::Numerical,
+                rounding: Some(0),
+                datetime_epoch: None,
+                decimal_scale: None,
+                datetime_format: None,
+                min: Some(min),
+                max: Some(max),
+                null_rate: None,
+                marginal: Marginal::Normal(NormalParams {
+                    loc: (min + max) / 2.0,
+                    scale: (max - min) / 20.0,
+                }),
+                ..Default::default()
+            },
+        );
+        TableModel {
+            version: 1,
+            table: table.to_string(),
+            dialect: "mysql".to_string(),
+            schema: None,
+            provenance: Provenance {
+                source: "test".to_string(),
+                converter_version: None,
+                sdv_version: None,
+                truncated: false,
+                trained_rows: None,
+            },
+            pk: vec![column.to_string()],
+            unique_columns: Vec::new(),
+            columns,
+            copula: CopulaInfo {
+                column_order: vec![column.to_string()],
+                correlation: vec![vec![1.0]],
+            },
+            fk_cardinality: Default::default(),
+        }
+    }
+
+    fn references_rule(table: &str, pk: &str, parent: &str) -> TableRule {
+        single_rule(
+            table,
+            vec![Relationship {
+                pk: pk.to_string(),
+                references: vec![parent.to_string()],
+                pool_strategy: PoolStrategy::Projection { unique: false },
+                null_label: "null".to_string(),
+                cardinality: Default::default(),
+                derive: Vec::new(),
+            }],
+        )
+    }
+
+    #[test]
+    fn referenced_non_key_column_is_not_forced_unique() {
+        // Issue #136: only a real PK/unique key must stay unique. `dict.code`
+        // is referenced but is neither pk nor a recorded unique column, so a
+        // single-level dictionary must generate duplicates instead of
+        // failing the categorical precheck.
+        let mut columns = HashMap::new();
+        columns.insert(
+            "code".to_string(),
+            ColumnModel {
+                logical_type: LogicalType::Categorical,
+                rounding: None,
+                datetime_epoch: None,
+                decimal_scale: None,
+                datetime_format: None,
+                marginal: Marginal::Categorical(CategoricalParams {
+                    values: vec!["X".to_string()],
+                    weights: vec![1.0],
+                }),
+                ..Default::default()
+            },
+        );
+        let dict = TableModel {
+            version: 1,
+            table: "dict".to_string(),
+            dialect: "mysql".to_string(),
+            schema: None,
+            provenance: Provenance {
+                source: "test".to_string(),
+                converter_version: None,
+                sdv_version: None,
+                truncated: false,
+                trained_rows: None,
+            },
+            pk: vec![],
+            unique_columns: Vec::new(),
+            columns,
+            copula: CopulaInfo {
+                column_order: vec!["code".to_string()],
+                correlation: vec![vec![1.0]],
+            },
+            fk_cardinality: Default::default(),
+        };
+        let mut models = HashMap::new();
+        models.insert("dict".to_string(), dict);
+        models.insert("item".to_string(), int_key_model("item", "code", 0.0));
+
+        let mut dict_rule = single_rule("dict", vec![]);
+        dict_rule.rows = Some(5);
+        let rules = SynthRules {
+            version: "1".to_string(),
+            tables: vec![dict_rule, references_rule("item", "code", "dict.code")],
+        };
+
+        let result = generate(&models, &rules, &GeneratorConfig::default())
+            .expect("non-key referenced column must not be forced unique");
+        let codes: Vec<String> = result.tables["dict"]
+            .iter()
+            .map(|row| row[0].to_string())
+            .collect();
+        assert_eq!(codes, vec!["\"X\""; 5]);
+    }
+
+    #[test]
+    fn referenced_unique_index_column_is_forced_unique() {
+        // The same column is enforced when the model records it as a
+        // single-column unique index even though it is not the pk.
+        let mut model = int_range_model("dict", "code", 1.0, 3.0);
+        model.pk = vec![];
+        model.unique_columns = vec!["code".to_string()];
+        let mut models = HashMap::new();
+        models.insert("dict".to_string(), model);
+        models.insert("item".to_string(), int_key_model("item", "code", 0.0));
+
+        let mut dict_rule = single_rule("dict", vec![]);
+        dict_rule.rows = Some(10);
+        let rules = SynthRules {
+            version: "1".to_string(),
+            tables: vec![dict_rule, references_rule("item", "code", "dict.code")],
+        };
+
+        let err = generate(&models, &rules, &GeneratorConfig::default())
+            .expect_err("unique-index referenced column must stay unique");
+        assert!(err.contains("dict.code"), "error: {err}");
+        assert!(err.contains("at most 3"), "error: {err}");
+    }
+
+    #[test]
+    fn referenced_key_grid_fill_covers_min_max_range() {
+        // Issue #136: an integer key whose marginal concentrates on a few
+        // values must fill the surplus from the whole [min, max] grid, not
+        // fail after 10k redraws. min=1, max=10 → exactly 10 unique values.
+        let mut models = HashMap::new();
+        models.insert(
+            "parent".to_string(),
+            int_range_model("parent", "id", 1.0, 10.0),
+        );
+        models.insert("child".to_string(), int_key_model("child", "id", 0.0));
+
+        let mut parent_rule = single_rule("parent", vec![]);
+        parent_rule.rows = Some(10);
+        let rules = SynthRules {
+            version: "1".to_string(),
+            tables: vec![parent_rule, references_rule("child", "id", "parent.id")],
+        };
+
+        let result = generate(&models, &rules, &GeneratorConfig::default())
+            .expect("grid fill must cover the requested unique keys");
+        let ids: Vec<i64> = result.tables["parent"]
+            .iter()
+            .map(|row| row[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 10);
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 10, "parent ids must be unique: {ids:?}");
+        assert!(
+            ids.iter().all(|id| (1..=10).contains(id)),
+            "filled keys must stay inside [min, max]: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn referenced_key_capacity_is_checked_before_redraws() {
+        // min=1, max=3 → at most 3 unique integer keys; requesting 10 rows
+        // must fail fast with the capacity, not after 10k redraws.
+        let mut models = HashMap::new();
+        models.insert(
+            "parent".to_string(),
+            int_range_model("parent", "id", 1.0, 3.0),
+        );
+        models.insert("child".to_string(), int_key_model("child", "id", 0.0));
+
+        let mut parent_rule = single_rule("parent", vec![]);
+        parent_rule.rows = Some(10);
+        let rules = SynthRules {
+            version: "1".to_string(),
+            tables: vec![parent_rule, references_rule("child", "id", "parent.id")],
+        };
+
+        let err = generate(&models, &rules, &GeneratorConfig::default())
+            .expect_err("capacity below row count must error");
+        assert!(err.contains("parent.id"), "error: {err}");
+        assert!(err.contains("at most 3"), "error: {err}");
+        assert!(err.contains("10 rows"), "error: {err}");
+        assert!(
+            !err.contains("redraws"),
+            "precheck must fire before the redraw budget: {err}"
         );
     }
 
@@ -3911,6 +4558,7 @@ mod tests {
                     column_order: vec!["total".to_string(), "user_id".to_string()],
                     correlation: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             },
         );
@@ -4009,6 +4657,7 @@ mod tests {
                         })
                         .collect(),
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             }
         }
@@ -4128,6 +4777,7 @@ mod tests {
                     column_order: vec![column.to_string()],
                     correlation: vec![vec![1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             }
         }
@@ -4272,6 +4922,7 @@ mod tests {
                     column_order: vec!["status".to_string()],
                     correlation: vec![vec![1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             },
         );
@@ -4332,6 +4983,7 @@ mod tests {
                     column_order: vec!["amount".to_string()],
                     correlation: vec![vec![1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             },
         );
@@ -4644,6 +5296,7 @@ mod tests {
                     column_order: vec!["id".to_string()],
                     correlation: vec![vec![1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             },
         );
@@ -4703,6 +5356,7 @@ mod tests {
                     column_order: vec!["id".to_string()],
                     correlation: vec![vec![1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             },
         );
@@ -4781,6 +5435,7 @@ mod tests {
                     column_order: vec!["value".to_string()],
                     correlation: vec![vec![1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             },
         );
@@ -4844,6 +5499,7 @@ mod tests {
                     column_order: vec!["value".to_string()],
                     correlation: vec![vec![1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             },
         );
@@ -4945,6 +5601,7 @@ mod tests {
                     column_order: vec!["amount".to_string(), "user_id".to_string()],
                     correlation: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             },
         );
@@ -5070,6 +5727,7 @@ tables:
                     column_order: vec!["amount".to_string(), "user_id".to_string()],
                     correlation: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             },
         );
@@ -5185,6 +5843,7 @@ tables:
                 column_order: vec!["user_id".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
 
@@ -5331,6 +5990,7 @@ tables:
                 column_order: vec!["user_id".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let models = HashMap::from([("users".to_string(), parent), ("orders".to_string(), child)]);
@@ -5435,6 +6095,7 @@ tables:
                 column_order: vec!["amt".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let models = HashMap::from([("payments".to_string(), model)]);
@@ -5494,6 +6155,7 @@ tables:
                 column_order: vec!["amt".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         }
     }
@@ -5604,6 +6266,7 @@ tables:
                 column_order: vec!["id".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let models = HashMap::from([("ids".to_string(), model)]);
@@ -5662,6 +6325,7 @@ tables:
                     column_order: vec!["created_at".to_string()],
                     correlation: vec![vec![1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             }
         }
@@ -5781,6 +6445,7 @@ tables:
                 column_order: vec![column.to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         }
     }
@@ -5815,6 +6480,7 @@ tables:
                 column_order: vec![a.to_string(), b.to_string()],
                 correlation: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         }
     }
@@ -6056,6 +6722,7 @@ tables:
                 column_order: vec!["v".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let models = HashMap::from([("t".to_string(), model)]);
@@ -6169,6 +6836,7 @@ tables:
                 column_order: vec!["a".to_string(), "b".to_string()],
                 correlation: vec![vec![1.0, rho], vec![rho, 1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         (model.clone(), HashMap::from([("t".to_string(), model)]))
@@ -6357,6 +7025,7 @@ tables:
                     vec![0.0, 0.0, 1.0],
                 ],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         HashMap::from([("t".to_string(), model)])
@@ -6449,6 +7118,7 @@ tables:
                     vec![0.0, 0.0, 1.0],
                 ],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         HashMap::from([("t".to_string(), model)])
@@ -6989,6 +7659,7 @@ tables:
                 column_order: vec!["status".to_string(), "amount".to_string()],
                 correlation: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         HashMap::from([("t".to_string(), model)])
@@ -7206,6 +7877,7 @@ tables:
                 column_order: vec![column.to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         }
     }
@@ -8500,6 +9172,7 @@ tables:
                 column_order: vec!["a".to_string(), "b".to_string()],
                 correlation: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let models = HashMap::from([("t".to_string(), model)]);
@@ -8574,6 +9247,7 @@ tables:
                 column_order: vec!["a".to_string(), "b".to_string()],
                 correlation: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let models = HashMap::from([("t".to_string(), model)]);
@@ -8883,6 +9557,7 @@ tables:
                 column_order: vec!["id".to_string(), column.to_string()],
                 correlation: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         }
     }
@@ -9134,6 +9809,7 @@ tables:
                 column_order: vec![column.to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         }
     }
@@ -9239,6 +9915,7 @@ tables:
                 column_order: vec!["a".to_string(), "b".to_string()],
                 correlation: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let models = HashMap::from([("t".to_string(), model)]);
@@ -9488,6 +10165,7 @@ tables:
                 column_order: vec!["k".to_string()],
                 correlation: vec![vec![1.0]],
             },
+            unique_columns: Vec::new(),
             fk_cardinality: Default::default(),
         };
         let mut models = HashMap::new();
@@ -9558,6 +10236,7 @@ tables:
                     column_order: vec![column.to_string()],
                     correlation: vec![vec![1.0]],
                 },
+                unique_columns: Vec::new(),
                 fk_cardinality: Default::default(),
             }
         }
