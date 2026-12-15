@@ -417,7 +417,9 @@ fn generate_with(
                             .ok_or_else(|| {
                                 format!(
                                     "table '{}': unique FK '{}' exhausted its parent pool \
-                                 ({} parent rows); reduce row count or set unique: false",
+                                 ({} parent rows); reduce this table's row count, raise the \
+                                 parent table's row count, or set unique: false on this \
+                                 relationship's pool_strategy",
                                     table_name, rel.column, rel.pool_size
                                 )
                             })?
@@ -563,10 +565,10 @@ fn generate_with(
                         return Err(format!(
                             "referenced column '{}.{}' exhausted its value space after \
                              {attempts} redraws; duplicated parent keys cannot satisfy an \
-                             FK-enforced load — if this column is continuous, raise the \
-                             parent table's row count or its value space (train --sample / \
-                             explicit values pool); otherwise set unique: false",
-                            table_name, col_name
+                             FK-enforced load — reduce this table's rows (rules.{}.rows or \
+                             the global --rows) or retrain with a larger train --sample to \
+                             widen the learned value space",
+                            table_name, col_name, table_name
                         ));
                     }
                 }
@@ -3848,6 +3850,158 @@ mod tests {
         assert!(
             err.contains("parent.id"),
             "error must name the column: {err}"
+        );
+    }
+
+    #[test]
+    fn referenced_column_exhaustion_error_names_working_remedies() {
+        // Issue #136: the redraw-exhaustion error used to end with "otherwise
+        // set unique: false". `unique` only exists on a relationship's
+        // pool_strategy and governs the *child* FK column, so on a referenced
+        // parent key the advice cannot work — rules.rs V3 and the phase-4
+        // guard reject every pinning field there anyway. The message must
+        // point at the levers that do work: fewer rows for this table, or a
+        // wider learned value space via a larger train --sample.
+        let mut columns = HashMap::new();
+        columns.insert(
+            "id".to_string(),
+            ColumnModel {
+                logical_type: LogicalType::Numerical,
+                rounding: Some(0),
+                datetime_epoch: None,
+                decimal_scale: None,
+                datetime_format: None,
+                marginal: Marginal::Normal(NormalParams {
+                    loc: 0.0,
+                    scale: 0.01,
+                }),
+                ..Default::default()
+            },
+        );
+        let parent = TableModel {
+            version: 1,
+            table: "parent".to_string(),
+            dialect: "mysql".to_string(),
+            schema: None,
+            provenance: Provenance {
+                source: "test".to_string(),
+                converter_version: None,
+                sdv_version: None,
+                truncated: false,
+                trained_rows: None,
+            },
+            pk: vec!["id".to_string()],
+            columns,
+            copula: CopulaInfo {
+                column_order: vec!["id".to_string()],
+                correlation: vec![vec![1.0]],
+            },
+            fk_cardinality: Default::default(),
+        };
+        let mut models = HashMap::new();
+        models.insert("parent".to_string(), parent);
+        models.insert("child".to_string(), int_key_model("child", "id", 0.0));
+
+        let mut parent_rule = single_rule("parent", vec![]);
+        parent_rule.rows = Some(200);
+        let child_rule = single_rule(
+            "child",
+            vec![Relationship {
+                pk: "id".to_string(),
+                references: vec!["parent.id".to_string()],
+                pool_strategy: PoolStrategy::Projection { unique: false },
+                null_label: "null".to_string(),
+                cardinality: Default::default(),
+                derive: Vec::new(),
+            }],
+        );
+        let rules = SynthRules {
+            version: "1".to_string(),
+            tables: vec![parent_rule, child_rule],
+        };
+
+        let err = generate(&models, &rules, &GeneratorConfig::default())
+            .expect_err("exhausted value space must error");
+        assert!(
+            err.contains("parent.id"),
+            "error must name the column: {err}"
+        );
+        assert!(
+            !err.contains("unique: false"),
+            "error must not suggest unique: false on a referenced parent key: {err}"
+        );
+        assert!(
+            err.contains("--rows") && err.contains("train --sample"),
+            "error should name the rows/retrain remedies: {err}"
+        );
+    }
+
+    #[test]
+    fn unique_fk_pool_exhaustion_error_scopes_unique_false_to_the_relationship() {
+        // Issue #136: the draw-time FK-pool error ended with a bare
+        // "set unique: false", which reads like advice about the parent key.
+        // The flag that actually helps is this relationship's
+        // pool_strategy `unique` (child-side reuse of parent keys), so the
+        // message must say so and keep the parent-row remedy.
+        //
+        // The preflight demand estimate uses the rule null_rate, but a
+        // referenced FK column has its effective null rate forced to 0, so
+        // demand is underestimated and this draw-time error stays reachable:
+        // b.a_id is referenced by c, b asks for 30 unique draws against a's
+        // 3-value pool while the preflight only budgets 3 (30 * (1 - 0.9)).
+        let mut models = HashMap::new();
+        models.insert("a".to_string(), numerical_model("a", "id", 0.0, 1.0));
+        models.insert("b".to_string(), int_key_model("b", "a_id", 0.0));
+
+        let mut a_rule = single_rule("a", vec![]);
+        a_rule.rows = Some(3);
+        let mut b_columns = HashMap::new();
+        b_columns.insert(
+            "a_id".to_string(),
+            ColumnRule {
+                null_rate: Some(0.9),
+                ..Default::default()
+            },
+        );
+        let mut b_rule = single_rule(
+            "b",
+            vec![Relationship {
+                pk: "a_id".to_string(),
+                references: vec!["a.id".to_string()],
+                pool_strategy: PoolStrategy::Projection { unique: true },
+                null_label: "null".to_string(),
+                cardinality: Default::default(),
+                derive: Vec::new(),
+            }],
+        );
+        b_rule.rows = Some(30);
+        b_rule.columns = b_columns;
+        let c_rule = single_rule(
+            "c",
+            vec![Relationship {
+                pk: "b_a_id".to_string(),
+                references: vec!["b.a_id".to_string()],
+                pool_strategy: PoolStrategy::Projection { unique: false },
+                null_label: "null".to_string(),
+                cardinality: Default::default(),
+                derive: Vec::new(),
+            }],
+        );
+        let rules = SynthRules {
+            version: "1".to_string(),
+            tables: vec![a_rule, b_rule, c_rule],
+        };
+
+        let err = generate(&models, &rules, &GeneratorConfig::default())
+            .expect_err("unique FK pool exhaustion must error");
+        assert!(err.contains("exhausted its parent pool"), "error: {err}");
+        assert!(
+            err.contains("pool_strategy"),
+            "error should scope unique: false to the relationship flag: {err}"
+        );
+        assert!(
+            err.contains("parent table's row count"),
+            "error should offer raising the parent row count: {err}"
         );
     }
 
