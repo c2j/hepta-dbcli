@@ -38,9 +38,10 @@ jobs:
 
       - name: Build 25M-row table pair
         run: |
-          docker exec ${{ job.services.mysql.id }} mysql -u root -ptestpass bench -e "
-            CREATE TABLE bench_t (id INT AUTO_INCREMENT PRIMARY KEY, c1 VARCHAR(32), c2 BIGINT);
-            INSERT INTO bench_t (c1, c2) SELECT CONCAT('s', n), n FROM (
+          set -euo pipefail
+          Q() { docker exec ${{ job.services.mysql.id }} mysql -u root -ptestpass bench -e "$1"; }
+          Q "CREATE TABLE bench_t (id INT PRIMARY KEY, c1 VARCHAR(32), c2 BIGINT);
+            INSERT INTO bench_t (id, c1, c2) SELECT n + 1, CONCAT('s', n), n FROM (
               SELECT a.x + b.x*10 + c.x*100 AS n FROM
               (SELECT 0 x UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4
                UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) a,
@@ -48,19 +49,21 @@ jobs:
                UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) b,
               (SELECT 0 x UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4
                UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) c
-            ) t;
-          "
+            ) t;"
+          # 显式 id（id+MAX(id)）：不依赖 AUTO_INCREMENT，避免大语句失败/回滚
+          # 留下 id 空洞导致 `id % 25000 = 0` 注入行数不确定（曾致 modified=993）。
           for i in $(seq 1 15); do
-            docker exec ${{ job.services.mysql.id }} mysql -u root -ptestpass bench -e \
-              "INSERT INTO bench_t (c1, c2) SELECT CONCAT(c1, 'x'), c2 FROM bench_t;"
+            Q "SET @o = COALESCE((SELECT MAX(id) FROM bench_t), 0);
+               INSERT INTO bench_t (id, c1, c2)
+                 SELECT id + @o, CONCAT(c1, 'x'), c2 FROM bench_t;"
           done
-          docker exec ${{ job.services.mysql.id }} mysql -u root -ptestpass bench -e "
-            DELETE FROM bench_t WHERE id > 25000000;
+          Q "DELETE FROM bench_t WHERE id > 25000000;
             CREATE TABLE bench_t2 AS SELECT * FROM bench_t;
             ALTER TABLE bench_t2 ADD PRIMARY KEY (id);
-            UPDATE bench_t2 SET c1 = CONCAT(c1, '-D') WHERE id % 25000 = 0;
-            SELECT COUNT(*) AS rows_left FROM bench_t;
-          "
+            UPDATE bench_t2 SET c1 = CONCAT(c1, '-D') WHERE id % 25000 = 0;"
+          ROWS=$(docker exec ${{ job.services.mysql.id }} mysql -N -u root -ptestpass bench \
+            -e "SELECT COUNT(*) FROM bench_t;")
+          [ "$ROWS" = "25000000" ] || { echo "fixture rows=$ROWS, expected 25000000 (build statement failed?)"; exit 1; }
 
       - name: Write config
         run: |
