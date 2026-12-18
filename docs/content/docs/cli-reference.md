@@ -108,6 +108,16 @@ Synthetic data generation pipeline (feature `synth`, on by default):
 | `validate` | Validate a trained model file (`-m, --model`) |
 | `report` | Score generated data against the train holdout baseline |
 
+**Parent-key capacity constraint (referenced primary/unique keys):** when generating
+without `--data`, a referenced parent key must be able to supply at least as many
+distinct values as the table's row count. The capacity comes from the trained model
+(observed values inside the trained `[min, max]` range, including the quantization
+grid), so a model trained on a small sample bounds the feasible row count — e.g. a
+`users.id` model covering 500 distinct values cannot back a `users: 1000` table.
+`synth report` / `generate` precheck this and fail fast with an actionable error
+instead of exhausting redraws; raise `train --sample` to widen the learned value
+space, or lower `rules.<table>.rows` / the global `--rows`.
+
 ## Global options {#global-options}
 
 `--config <PATH>` and `--name <NAME>` apply to all subcommands, matching the config resolution described in [Getting started]({{< relref "getting-started" >}}#configure-a-connection).

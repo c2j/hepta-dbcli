@@ -108,6 +108,14 @@ hepta_dbcli load --data ./export/ --format jsonl
 | `validate` | 校验训练好的模型文件(`-m, --model`) |
 | `report` | 对照 train 的 holdout 基线为生成数据评分 |
 
+
+**父键容量约束（被引用的主键/唯一键）**：省略 `--data` 现场生成时，被引用父键可提供的
+唯一值数量必须不少于该表行数。容量来自训练模型（训练 `[min, max]` 值域内的观测值，
+含量化网格），因此小样本训练的模型会限制可行行数——例如 `users.id` 模型仅覆盖 500 个
+唯一值时，无法支撑 `users: 1000`。`synth report` / `generate` 会预检并快速报错（附
+可操作建议），不再空转重抽；应提高 `train --sample` 扩大学习值域，或调低
+`rules.<table>.rows` / 全局 `--rows`。
+
 ## 全局参数 {#global-options}
 
 `--config <PATH>` 与 `--name <NAME>` 对所有子命令生效,连接解析方式见[快速上手]({{< relref "getting-started.zh.md" >}}#configure-a-connection)。
