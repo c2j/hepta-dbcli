@@ -78,6 +78,7 @@ jobs:
           ./target/debug/hepta_dbcli delta-diff --config /tmp/bench.toml \
             --left l --right r --left-table bench_t --right-table bench_t2 \
             --strategy hashdiff --consistency none \
+            --statement-timeout 900 \
             --format json --output /tmp/report.json || EXIT=$?
           ELAPSED=$(( $(date +%s) - START ))
           [ "$EXIT" = "1" ] || { echo "expected exit 1 (diff), got $EXIT"; exit 1; }
