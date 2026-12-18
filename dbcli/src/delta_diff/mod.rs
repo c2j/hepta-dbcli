@@ -522,6 +522,18 @@ async fn execute_diff_inner(
     let registry = crate::create_registry();
     let timeout_ms = args.statement_timeout.saturating_mul(1000);
 
+    // CLI --statement-timeout 必须覆盖连接池的 timeout_config：MySQL 池在每次
+    // acquire 时执行 SET max_execution_time（pool.rs），worker 分片查询用的
+    // 池化连接若沿用配置默认（30s），大分片会被 ERROR 3024 中断。
+    let with_stmt_timeout = |side: &config::ResolvedConnection| {
+        let mut s = side.clone();
+        s.timeout_config.statement_timeout =
+            Some(std::time::Duration::from_secs(args.statement_timeout));
+        s
+    };
+    let left = &with_stmt_timeout(left);
+    let right = &with_stmt_timeout(right);
+
     let (lpool, mut lconn) = connect_side(&registry, left).await?;
     let (rpool, mut rconn) = connect_side(&registry, right).await?;
     for conn in [&mut lconn, &mut rconn] {
